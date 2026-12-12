@@ -54,6 +54,142 @@ for(const harness of ['pi','omp']) test(`${harness}: generated extension same in
  await commands.purge.handler('on',ctx);assert.match(JSON.stringify((await hooks.before_agent_start({systemPrompt:host})).systemPrompt),/VERSION B/);
  state('replace','b',{armed:{}});assert.deepEqual((await hooks.before_agent_start({systemPrompt:host})).systemPrompt,host);
 });
+test('pi 1.5.x replace strips identity & <docs> while preserving custom <docs>, supports {{cwd}} & no-op off skip', async () => {
+ const pi152 = [
+  'You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.',
+  '<tools>\n- read: Read file\n</tools>',
+  '<rules>\n- Be concise in your responses\n</rules>',
+  '<docs>\nPi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: C:/pi/README.md\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.\n</docs>',
+  '<project_context>\n<docs>USER CUSTOM DOCS</docs>\n</project_context>',
+  '<cwd>\nH:/WorkSpace\n</cwd>',
+ ].join('\n\n');
+ writeFileSync(join(root, 'personas', 'cwdp.md'), 'PERSONA IN {{cwd}}');
+ state('replace', 'cwdp');
+ const hooks = {}, commands = {}, notes = [];
+ (await fromSource(extensionSource(root, 'pi') + '\n// pi152')).default({
+  on: (k, v) => hooks[k] = v,
+  registerCommand: (k, v) => commands[k] = v,
+ });
+ const replaced = (await hooks.before_agent_start({ systemPrompt: pi152, systemPromptOptions: { cwd: 'H:\\WorkSpace\\proj' } })).systemPrompt;
+ assert.ok(replaced.startsWith('PERSONA IN H:/WorkSpace/proj'), replaced);
+ assert.doesNotMatch(replaced, /coding assistant running inside pi/);
+ assert.doesNotMatch(replaced, /Pi documentation \(read only/);
+ assert.match(replaced, /<tools>/);
+ assert.match(replaced, /<rules>/);
+ assert.match(replaced, /<docs>USER CUSTOM DOCS<\/docs>/);
+ assert.match(replaced, /<cwd>/);
+ assert.doesNotMatch(replaced, /<\/rules>\n\n\n+<project_context>/);
+
+ // 旧版无 <docs> 标签的裸文本同样切除
+ const barePi = 'You are an expert coding assistant operating inside pi, a coding agent harness.\n\nPi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):\n- Always read pi .md files completely and follow links to related docs (e.g., tui.md for TUI API details)\n\nProject-specific instructions:';
+ const bareOut = (await hooks.before_agent_start({ systemPrompt: barePi })).systemPrompt;
+ assert.doesNotMatch(bareOut, /Pi documentation \(read only/);
+ assert.match(bareOut, /Project-specific instructions:/);
+
+ // 切回 off：带 systemPromptOptions 且未改动宿主时不返回 systemPrompt（避免触发 forceSystemPrompt）
+ state('off', 'cwdp');
+ const restored = (await hooks.before_agent_start({ systemPrompt: replaced, systemPromptOptions: { cwd: 'H:/WorkSpace/proj' } })).systemPrompt;
+ assert.equal(restored, pi152);
+ const noop = await hooks.before_agent_start({ systemPrompt: pi152, systemPromptOptions: { cwd: 'H:/WorkSpace/proj' } });
+ assert.equal(noop, undefined);
+
+ // /purge reload 给明确回显
+ await commands.purge.handler('reload', { ui: { notify: (msg) => notes.push(msg) } });
+ assert.match(notes.at(-1), /已重读/);
+});
+test('pi 1.8+ structured sections: avoids forceSystemPrompt, preserves peer extension sections, deduplicates managed AGENTS.md block and restores on off', async () => {
+ writeFileSync(join(root, 'personas', 'cwdp2.md'), 'PERSONA IN {{cwd}}');
+ state('replace', 'cwdp2');
+ const hooks = {}, commands = {};
+ (await fromSource(extensionSource(root, 'pi') + '\n// pi180')).default({
+  on: (k, v) => hooks[k] = v,
+  registerCommand: (k, v) => commands[k] = v,
+ });
+
+ // 1. before_agent_start 带 systemPromptOptions.sections 时不返回 { systemPrompt }，避免触发 forceSystemPrompt
+ const options = { cwd: 'H:\\WorkSpace\\proj', sections: {} };
+ const bas = await hooks.before_agent_start({ systemPrompt: 'You are a coding assistant running inside pi.', systemPromptOptions: options });
+ assert.equal(bas, undefined);
+ assert.equal('forceSystemPrompt' in options, false);
+
+ // 2. 模拟其他扩展在 before_agent_start 后写入 magic_context / ponytail / mcp_servers，且宿主从 AGENTS.md 读入常驻托管块
+ const hostSections = {
+  preamble: 'You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.',
+  tools: '<tools>\n- read: Read file\n</tools>',
+  rules: '<rules>\n- Be concise\n</rules>',
+  docs: '<docs>\nPi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: C:/pi/README.md\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.\n</docs>',
+  project_context: '<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="C:\\pi\\AGENTS.md">\n# User Rule\nKeep me.\n\n# >>> agent-purge\nPERSONA IN {{cwd}}\n# <<< agent-purge\n</project_instructions>\n</project_context>',
+  cwd: '<cwd>\nH:/WorkSpace/proj\n</cwd>',
+  magic_context: '<magic_context>\nMAGIC_SECTION\n</magic_context>',
+  ponytail: '<ponytail>\nPONYTAIL_SECTION\n</ponytail>',
+  mcp_servers: '<mcp_servers>\nMCP_SECTION\n</mcp_servers>',
+ };
+ const onlyManagedProjectContext = '<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="C:\\pi\\AGENTS.md">\n\n# >>> agent-purge\nPERSONA IN {{cwd}}\n# <<< agent-purge\n\n</project_instructions>\n</project_context>';
+
+ // replace: 替换 preamble（支持 {{cwd}}）、剥离内置 <docs>、去除 AGENTS.md 托管块但保留用户规则，同时保留所有其他扩展 sections
+ const ev1 = { messages: [{ role: 'system', content: '', sections: structuredClone(hostSections), timestamp: 1 }, { role: 'user', content: 'hi' }] };
+ await hooks.context_with_system(ev1);
+ assert.equal(ev1.messages[0].sections.preamble, 'PERSONA IN H:/WorkSpace/proj');
+ assert.equal('docs' in ev1.messages[0].sections, false);
+ assert.equal(ev1.messages[0].sections.magic_context, hostSections.magic_context);
+ assert.equal(ev1.messages[0].sections.ponytail, hostSections.ponytail);
+ assert.equal(ev1.messages[0].sections.mcp_servers, hostSections.mcp_servers);
+ assert.match(ev1.messages[0].sections.project_context, /Keep me\./);
+ assert.doesNotMatch(ev1.messages[0].sections.project_context, /# >>> agent-purge/);
+
+ // AGENTS.md 里只有托管块（无其他用户规则）时，整段空壳 project_context 被移除
+ const evOnlyManaged = { messages: [{ role: 'system', content: '', sections: { ...structuredClone(hostSections), project_context: onlyManagedProjectContext }, timestamp: 2 }] };
+ await hooks.context_with_system(evOnlyManaged);
+ assert.equal('project_context' in evOnlyManaged.messages[0].sections, false);
+
+ // append: 保留原 preamble 与 docs、追加 agent-purge section，依然保留扩展 sections 且不重复常驻托管块
+ state('append', 'cwdp2');
+ const evAppend = structuredClone(ev1);
+ await hooks.context_with_system(evAppend);
+ assert.equal(evAppend.messages[0].sections.preamble, hostSections.preamble);
+ assert.equal(evAppend.messages[0].sections.docs, hostSections.docs);
+ assert.equal(evAppend.messages[0].sections['agent-purge'], 'PERSONA IN H:/WorkSpace/proj');
+ assert.equal(evAppend.messages[0].sections.magic_context, hostSections.magic_context);
+ assert.doesNotMatch(evAppend.messages[0].sections.project_context, /# >>> agent-purge/);
+
+ // strict: 仅保留人设，且不污染后续会话中途系统增量消息
+ state('strict', 'cwdp2');
+ const evStrict = {
+  messages: [
+   structuredClone(evAppend.messages[0]),
+   { role: 'user', content: 'turn 1' },
+   { role: 'system', content: '', sections: { ponytail: '<ponytail>\nUPDATED\n</ponytail>' }, timestamp: 3 },
+  ],
+ };
+ await hooks.context_with_system(evStrict);
+ assert.deepEqual(evStrict.messages[0].sections, { preamble: 'PERSONA IN H:/WorkSpace/proj' });
+ assert.deepEqual(evStrict.messages[2].sections, {});
+
+ // off: 还原完整宿主 sections（保留其他扩展 sections），并清理残留的常驻托管块
+ state('off', 'cwdp2');
+ const evOff = structuredClone(evStrict);
+ await hooks.context_with_system(evOff);
+ assert.equal(evOff.messages[0].sections.preamble, hostSections.preamble);
+ assert.equal(evOff.messages[0].sections.docs, hostSections.docs);
+ assert.equal(evOff.messages[0].sections.magic_context, hostSections.magic_context);
+ assert.equal(evOff.messages[0].sections.ponytail, hostSections.ponytail);
+ assert.equal(evOff.messages[0].sections.mcp_servers, hostSections.mcp_servers);
+ assert.equal('agent-purge' in evOff.messages[0].sections, false);
+ assert.match(evOff.messages[0].sections.project_context, /Keep me\./);
+ assert.doesNotMatch(evOff.messages[0].sections.project_context, /# >>> agent-purge/);
+ assert.deepEqual(evOff.messages[2].sections, { ponytail: '<ponytail>\nUPDATED\n</ponytail>' });
+});
+test('pi/omp off cleans residual resident agent-purge block from host system prompt', async () => {
+ state('replace', 'b'); const hooks = {}, commands = {};
+ const ext = (await fromSource(extensionSource(root, 'pi'))).default;
+ ext({ on: (k, v) => hooks[k] = v, registerCommand: (k, v) => commands[k] = v });
+ const resident = '# >>> agent-purge\nRESIDENT XIAOMAJIANG\n# <<< agent-purge\n\nYou are an AI assistant.\nTOOLS';
+ const ctx = { ui: { notify() {} } };
+ await commands.purge.handler('off', ctx);
+ const out = (await hooks.before_agent_start({ systemPrompt: resident })).systemPrompt;
+ assert.equal(out, 'You are an AI assistant.\nTOOLS');
+ assert.doesNotMatch(out, /RESIDENT XIAOMAJIANG/);
+});
 test('pi context: preserves content metadata and user attachments; off removes only own user prefix',async()=>{
  state('append','a',{piUserLayer:true});const hooks={};(await fromSource(extensionSource(root,'pi')+'\n// context')).default({on:(k,v)=>hooks[k]=v,registerCommand(){}});
  const original=[{role:'system',content:[{type:'text',text:'TOOLS',cache_control:{type:'ephemeral'}}]},{role:'user',content:[{type:'text',text:'QUESTION'},{type:'image',source:{data:'Y'}}]}];
